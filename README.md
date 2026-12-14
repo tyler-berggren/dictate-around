@@ -106,8 +106,8 @@ running:  listening=true hotkey=double-fn accessibility=true state=idle mic=Head
 
 ## Using it
 
-1. **Click into a text field** and **double-tap Fn**. You hear a *tink* and see 🎙 in the menu
-   bar. dictate-around has noted the app, the window and the exact field you're in, and is
+1. **Click into a text field** and **double-tap Fn**. You may briefly see ⌛ while the mic starts.
+   The *tink* and 🎙 mean microphone samples are reaching the recording. dictate-around has noted the app, the window and the exact field you're in, and is
    recording.
 2. **Talk, and move around as much as you like.** Click links, scroll, switch apps, type
    somewhere else. Nothing is typed while you talk, so nothing can interrupt it. Other audio is
@@ -136,6 +136,7 @@ doesn't need to exist.
 |---|---|---|
 | `hotkey` | `"double-fn"` | What starts and stops recording. See [Hotkeys](#hotkeys). |
 | `mic` | system input | The input device to record from, by its exact name. See [Choosing a mic](#choosing-a-mic). |
+| `warmMic` | `false` | Keep the microphone active between takes so you can speak on the first double-tap. Requires Python 3 at /usr/bin/python3 (Command Line Tools). |
 | `duck` | `"mid"` | How far to turn other audio down while recording: `"min"`, `"mid"`, `"max"` or `"off"`. |
 | `language` | `"en"` | The language you speak, as a whisper language code (`"de"`, `"es"`, `"ja"`...), or `"auto"` to detect it. |
 | `returnToCurrent` | `false` | After pasting, go back to wherever you were when you stopped, instead of staying in the original field. |
@@ -231,14 +232,11 @@ While you're recording, other audio (music, videos, a call) is turned down and c
 stop, like with macOS Dictation.
 
 It doesn't change your device's volume, which many USB and Bluetooth headsets don't let macOS
-control anyway. Instead, a small helper turns on Apple's voice-processing audio path, which
-lowers *other* apps' audio, the same mechanism FaceTime and Dictation use. It records nothing:
-recording is done separately, so the helper can't affect what's captured.
+control anyway. The helper asks Core Audio to lower playback on the current output device
+without opening another microphone input. It uses the undocumented `AudioDeviceDuck` function.
+If macOS removes that function, recording continues at normal playback volume.
 
-- **Levels:** `min`, `mid` (default) and `max`. Apple offers these three levels, not a
-  percentage. `off` turns ducking off.
-- **It starts about a second after the *tink*,** while voice processing spins up. Recording
-  starts immediately, so your first words aren't lost, only the music dips a moment later.
+- **Levels:** Choose `min`, `mid` (default), `max` or `off`.
 - **It always ends.** The helper stops when you stop recording, when recording fails, and on its
   own if Hammerspoon quits or crashes.
 
@@ -251,7 +249,7 @@ Four pieces, all local:
 | [Hammerspoon](https://www.hammerspoon.org) | Watches for the hotkey, remembers where you started (the app, the window, and the text field through the macOS Accessibility API), runs the other pieces, and pastes. `dictate-around.lua` is a Hammerspoon module. |
 | [ffmpeg](https://ffmpeg.org) | Records from the chosen device by name through AVFoundation, as 16 kHz mono WAV, until it's told to stop. |
 | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) | Turns the recording into text on your Mac, using the GPU on Apple silicon. |
-| `dictate-around-duck` | A small Swift helper that turns other audio down through voice processing for as long as it runs. |
+| `dictate-around-duck` | A small Swift helper that turns other audio down through Core Audio for as long as it runs. |
 
 When you stop, the text has to land in a field that may no longer be in front. Recent macOS
 versions bring an app forward asynchronously, so pasting straight away goes to the wrong app.
@@ -313,6 +311,7 @@ Tools (`xcode-select --install`) and re-run `./install.sh`. Ducking needs macOS 
 
 ## Privacy
 
+- With `warmMic` enabled, macOS shows the microphone in use while idle. The helper keeps the latest quarter-second in memory and includes it at the start of each take. Set `warmMic` to `false` and reload Hammerspoon to release the mic between takes. After a reload or device reconnection, the device needs a moment to warm up.
 - Audio is recorded to one temporary file, `$TMPDIR/dictate-around.wav`, overwritten on every use.
 - Transcription runs entirely on your Mac. The only network access is the installer downloading
   the model once from Hugging Face, and Homebrew installing the tools.

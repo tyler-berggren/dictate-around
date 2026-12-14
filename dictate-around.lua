@@ -35,6 +35,7 @@ if not hs.fs.attributes(M.configPath) and hs.fs.attributes(HOME .. "/.config/cla
 end
 
 local defaults = {
+  warmMic         = false,
   hotkey          = "double-fn",
   mic             = nil,
   model           = HOME .. "/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin",
@@ -67,14 +68,12 @@ end
 
 local cfg = loadConfig()
 local wav = (os.getenv("TMPDIR") or "/tmp/") .. "dictate-around.wav"
-local state = "idle"   -- idle | recording | stopping | transcribing
+local state = "idle"   -- idle | starting | recording | stopping | transcribing
 local origin = nil     -- { app, win, el } captured when recording starts
 local recTask, indicator = nil, nil
 local duckTask = nil   -- the dictate-around-duck process while other audio is turned down
 
--- Turn other audio down while recording. The helper runs Apple's voice-processing path, whose
--- ducking lowers everything else playing (as macOS Dictation does) without touching device
--- volume, so it also works on outputs with no volume control. It records nothing; ffmpeg does.
+-- Duck playback without reopening the microphone or changing device volume.
 local function duck()
   local level = tostring(cfg.duck or "off"):lower()
   if level == "off" or level == "false" or duckTask then return end
@@ -185,33 +184,44 @@ local function transcribe()
       :gsub("^%s+", ""):gsub("%s+$", "")
     if text == "" then return reset("No speech detected") end
     insert(text)
-  end, { "-m", cfg.model, "-f", wav, "-l", cfg.language, "-nt", "-np" }):start()
+  end, { "-m", cfg.model, "-f", wav, "-l", cfg.language, "-np" }):start()
 end
 
 local function startRecording()
   local mic = micName()
   if not mic then return reset("dictate-around: no input device found") end
+  os.remove(wav)
+  state = "starting"
+  recTask = hs.task.new(cfg.ffmpeg, function(_, _, err)
+    if state == "stopping" then
+      transcribe() -- ffmpeg exits 255 on SIGINT; the file is complete
+    elseif state == "starting" or state == "recording" then
+      reset("Recording failed (is \"" .. mic .. "\" connected?)\n" .. (err or ""):sub(-200))
+    end
+  end, { "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "avfoundation", "-probesize", "32", "-analyzeduration", "1",
+         "-thread_queue_size", "512", "-i", ":" .. mic,
+         "-ac", "1", "-ar", "16000", "-flush_packets", "1", wav })
+  if not recTask:start() then return reset("dictate-around: couldn't start ffmpeg") end
   origin = {
     app = hs.application.frontmostApplication(),
     win = hs.window.focusedWindow(),
     el  = focusedElement(),
   }
-  os.remove(wav)
-  state = "recording"
-  recTask = hs.task.new(cfg.ffmpeg, function(_, _, err)
-    if state == "stopping" then
-      transcribe() -- ffmpeg exits 255 on SIGINT; the file is complete
-    elseif state == "recording" then
-      reset("Recording failed (is \"" .. mic .. "\" connected?)\n" .. (err or ""):sub(-200))
-    end
-  end, { "-hide_banner", "-loglevel", "error", "-y",
-         "-f", "avfoundation", "-i", ":" .. mic,
-         "-ac", "1", "-ar", "16000", wav })
-  if not recTask:start() then return reset("dictate-around: couldn't start ffmpeg") end
-  showIndicator("🎙")
-  hs.sound.getByName("Tink"):play()
-  hs.timer.doAfter(0.25, function()
-    if state == "recording" then duck() end -- after the tink, so it plays at full volume
+  showIndicator("⌛")
+  local task = recTask
+  local ready
+  ready = hs.timer.doEvery(0.03, function()
+    if recTask ~= task or state ~= "starting" then ready:stop(); return end
+    -- A flushed WAV larger than its header contains captured microphone samples.
+    if (hs.fs.attributes(wav, "size") or 0) <= 128 then return end
+    ready:stop()
+    state = "recording"
+    showIndicator("🎙")
+    hs.sound.getByName("Tink"):play()
+    hs.timer.doAfter(0.25, function()
+      if recTask == task and state == "recording" then duck() end
+    end)
   end)
 end
 
@@ -222,9 +232,67 @@ local function stopRecording()
   recTask:interrupt() -- SIGINT lets ffmpeg finish writing the file
 end
 
+-- The warm helper owns the mic between takes. A marker opens the WAV on the next
+-- audio block. Removing it closes the WAV before Whisper starts.
+local warmTask, marker, warmReady, warmMic
+local helper = HOME .. "/.hammerspoon/dictate-around-capture.py"
+
+local function arm()
+  local mic = micName()
+  if not mic or warmTask then return end
+  marker = os.tmpname()
+  os.remove(marker)
+  warmReady, warmMic = false, mic
+  warmTask = hs.task.new("/usr/bin/python3", function(code)
+    warmTask, warmReady = nil, false
+    os.remove(marker)
+    if state == "stopping" and code == 0 then transcribe()
+    elseif state == "recording" or state == "starting" or state == "stopping" then
+      reset("Microphone stream interrupted: " .. mic)
+    end
+  end, function(_, out)
+    if out and out:find("ready", 1, true) then
+      warmReady = true
+      if state == "starting" then
+        state = "recording"
+        showIndicator("🎙")
+        hs.sound.getByName("Tink"):play()
+        duck()
+      end
+    end
+    return true
+  end, { helper, HOME .. "/.local/share/dictate-around/dictate-around-mic", mic, marker, wav })
+  if not warmTask:start() then warmTask = nil end
+end
+
+local function startWarm()
+  if not warmTask then arm() end
+  if not warmTask then return reset("Couldn't open the microphone") end
+  os.remove(wav)
+  local file = io.open(marker, "w")
+  if not file then return reset("Couldn't start the recording") end
+  file:close()
+  state = warmReady and "recording" or "starting"
+  origin = { app = hs.application.frontmostApplication(), win = hs.window.focusedWindow(),
+             el = focusedElement() }
+  showIndicator(warmReady and "🎙" or "⌛")
+  if warmReady then hs.sound.getByName("Tink"):play(); duck() end
+end
+
 local function toggle()
+  if cfg.warmMic then
+    if state == "idle" then startWarm()
+    elseif state == "recording" or state == "starting" then
+      state = "stopping"
+      local file = io.open(marker, "a")
+      if file then file:write("stop"); file:close() else warmTask:terminate() end
+      unduck()
+      hs.sound.getByName("Pop"):play()
+    end
+    return
+  end
   if state == "idle" then startRecording()
-  elseif state == "recording" then stopRecording()
+  elseif state == "starting" or state == "recording" then stopRecording()
   end -- taps while stopping or transcribing are ignored
 end
 
@@ -321,6 +389,15 @@ end
 local bindError
 M.tap, bindError = bindHotkey(cfg.hotkey)
 
+if cfg.warmMic and M.tap then
+  arm()
+  M.rearm = hs.timer.doEvery(1, function()
+    if state ~= "idle" and state ~= "transcribing" then return end
+    if warmTask and micName() ~= warmMic then warmTask:terminate()
+    elseif not warmTask then arm() end
+  end)
+end
+
 -- One-line health report, for `install.sh --status`.
 function M.status()
   local listening = false
@@ -328,11 +405,11 @@ function M.status()
     -- an eventtap reports isEnabled(); a bound hs.hotkey is live as long as it exists
     if M.tap.isEnabled then listening = M.tap:isEnabled() else listening = true end
   end
-  return string.format("listening=%s hotkey=%s accessibility=%s state=%s mic=%s model=%s duck=%s",
+  return string.format("listening=%s hotkey=%s accessibility=%s state=%s mic=%s model=%s duck=%s warmMic=%s",
     tostring(listening), bindError and ("ERROR " .. bindError) or cfg.hotkey,
     tostring(hs.accessibilityState()), state,
     tostring(micName()), hs.fs.attributes(cfg.model) and "ok" or "missing",
-    tostring(cfg.duck) .. ((tostring(cfg.duck) ~= "off" and not hs.fs.attributes(cfg.duckHelper)) and " (helper not built)" or ""))
+    tostring(cfg.duck) .. ((tostring(cfg.duck) ~= "off" and not hs.fs.attributes(cfg.duckHelper)) and " (helper not built)" or ""), cfg.warmMic and (warmReady and "ready" or "warming") or "off")
 end
 
 if bindError then

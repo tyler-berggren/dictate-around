@@ -31,6 +31,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODULE_SRC="$HERE/dictate-around.lua"
 DUCK_SRC="$HERE/dictate-around-duck.swift"
+MIC_BIN="$HOME/.local/share/dictate-around/dictate-around-mic"
 DUCK_BIN="$HOME/.local/share/dictate-around/dictate-around-duck"
 HS_DIR="$HOME/.hammerspoon"
 HS_INIT="$HS_DIR/init.lua"
@@ -130,6 +131,7 @@ MIC=""; HOTKEY=""; DUCK=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --status)
+      [ -L "$HS_DIR/dictate-around-capture.py" ] && rm "$HS_DIR/dictate-around-capture.py"
       [ -L "$HS_LINK" ] && say "module:   $HS_LINK -> $(readlink "$HS_LINK")" || say "module:   not linked"
       grep -qxF -e "$BEGIN" "$HS_INIT" 2>/dev/null && say "init.lua: hooked" || say "init.lua: not hooked"
       [ -f "$CONFIG" ] && say "config:   $(tr -d '\n' < "$CONFIG" | tr -s ' ')" || say "config:   none (double-fn, system input)"
@@ -145,8 +147,9 @@ while [ $# -gt 0 ]; do
       list_inputs; exit 0 ;;
     --uninstall)
       remove_block
+      [ -L "$HS_DIR/dictate-around-capture.py" ] && rm "$HS_DIR/dictate-around-capture.py"
       [ -L "$HS_LINK" ] && rm "$HS_LINK"
-      rm -f "$DUCK_BIN"
+      rm -f "$DUCK_BIN" "$MIC_BIN"
       pgrep -x Hammerspoon >/dev/null && reload_hammerspoon
       say "Removed the dictate-around hook and module link."
       say "Left in place: Hammerspoon, ffmpeg, whisper-cpp, $MODEL, $CONFIG."
@@ -202,6 +205,13 @@ elif [ ! -x "$DUCK_BIN" ] || [ "$DUCK_SRC" -nt "$DUCK_BIN" ]; then
   fi
 fi
 
+if [ ! -x "$MIC_BIN" ] || [ "$HERE/microphone.swift" -nt "$MIC_BIN" ]; then
+  if xcrun --find swiftc >/dev/null 2>&1; then
+    mkdir -p "$(dirname "$MIC_BIN")"
+    xcrun swiftc -O -o "$MIC_BIN" "$HERE/microphone.swift" || warn "Couldn't build the warm microphone helper."
+  fi
+fi
+
 # 4. Module link and init.lua hook
 mkdir -p "$HS_DIR"
 if [ -e "$HS_LINK" ] && [ ! -L "$HS_LINK" ] && ! cmp -s "$MODULE_SRC" "$HS_LINK"; then
@@ -209,6 +219,7 @@ if [ -e "$HS_LINK" ] && [ ! -L "$HS_LINK" ] && ! cmp -s "$MODULE_SRC" "$HS_LINK"
   exit 1
 fi
 ln -sfn "$MODULE_SRC" "$HS_LINK"
+ln -sfn "$HERE/capture.py" "$HS_DIR/dictate-around-capture.py"
 remove_block
 printf '%s\ndictateAround = require("dictate-around")\n%s\n' "$BEGIN" "$END" >> "$HS_INIT"
 
