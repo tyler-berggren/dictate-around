@@ -136,6 +136,7 @@ doesn't need to exist.
 |---|---|---|
 | `hotkey` | `"double-fn"` | What starts and stops recording. See [Hotkeys](#hotkeys). |
 | `mic` | system input | The input device to record from, by its exact name. See [Choosing a mic](#choosing-a-mic). |
+| `nativeMic` | `false` | Use the native recorder on demand. With `warmMic` off, the mic opens on double-tap and closes after each take. Wait for the tink before speaking. Requires the Command Line Tools and the installed native helper. |
 | `warmMic` | `false` | Keep the microphone active between takes so you can speak on the first double-tap. Requires Python 3 at /usr/bin/python3 (Command Line Tools). |
 | `duck` | `"mid"` | How far to turn other audio down while recording: `"min"`, `"mid"`, `"max"` or `"off"`. |
 | `language` | `"en"` | The language you speak, as a whisper language code (`"de"`, `"es"`, `"ja"`...), or `"auto"` to detect it. |

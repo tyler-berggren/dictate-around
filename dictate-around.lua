@@ -36,6 +36,7 @@ end
 
 local defaults = {
   warmMic         = false,
+  nativeMic       = false,
   hotkey          = "double-fn",
   mic             = nil,
   model           = HOME .. "/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin",
@@ -265,12 +266,15 @@ local function arm()
   if not warmTask:start() then warmTask = nil end
 end
 
-local function startWarm()
+local function startNative()
   if not warmTask then arm() end
   if not warmTask then return reset("Couldn't open the microphone") end
   os.remove(wav)
   local file = io.open(marker, "w")
-  if not file then return reset("Couldn't start the recording") end
+  if not file then
+    warmTask:terminate()
+    return reset("Couldn't start the recording")
+  end
   file:close()
   state = warmReady and "recording" or "starting"
   origin = { app = hs.application.frontmostApplication(), win = hs.window.focusedWindow(),
@@ -280,8 +284,8 @@ local function startWarm()
 end
 
 local function toggle()
-  if cfg.warmMic then
-    if state == "idle" then startWarm()
+  if cfg.warmMic or cfg.nativeMic then
+    if state == "idle" then startNative()
     elseif state == "recording" or state == "starting" then
       state = "stopping"
       local file = io.open(marker, "a")
