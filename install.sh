@@ -131,7 +131,6 @@ MIC=""; HOTKEY=""; DUCK=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --status)
-      [ -L "$HS_DIR/dictate-around-capture.py" ] && rm "$HS_DIR/dictate-around-capture.py"
       [ -L "$HS_LINK" ] && say "module:   $HS_LINK -> $(readlink "$HS_LINK")" || say "module:   not linked"
       grep -qxF -e "$BEGIN" "$HS_INIT" 2>/dev/null && say "init.lua: hooked" || say "init.lua: not hooked"
       [ -f "$CONFIG" ] && say "config:   $(tr -d '\n' < "$CONFIG" | tr -s ' ')" || say "config:   none (double-fn, system input)"
