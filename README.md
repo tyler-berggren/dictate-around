@@ -384,8 +384,4 @@ brew uninstall whisper-cpp            # and ffmpeg / hammerspoon, if nothing els
 
 ---
 
-dictate-around also ships as a module of [tb-claude-kit](https://github.com/tyler-berggren/tb-claude-kit),
-a Claude Code harness, where `scripts/install-dictate-around` runs this installer. It works the
-same either way.
-
 MIT licensed. See [LICENSE](LICENSE).
