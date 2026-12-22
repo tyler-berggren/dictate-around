@@ -37,7 +37,6 @@ HS_DIR="$HOME/.hammerspoon"
 HS_INIT="$HS_DIR/init.lua"
 HS_LINK="$HS_DIR/dictate-around.lua"
 CONFIG="$HOME/.config/dictate-around/config.json"
-OLD_CONFIG="$HOME/.config/claude-kit/dictate-around.json"   # before dictate-around had its own repo
 MODEL_DIR="$HOME/.local/share/whisper"
 # Apple silicon gets large-v3-turbo; Intel a smaller English model, so transcription stays quick.
 DEFAULT_MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
@@ -46,7 +45,6 @@ INTEL=""; [ "$(uname -m)" = "x86_64" ] && INTEL=1
 MODEL_URL="${MODEL_URL:-$DEFAULT_MODEL_URL}"
 MODEL="$MODEL_DIR/$(basename "$MODEL_URL")"
 BEGIN="-- BEGIN:dictate-around (managed by dictate-around install.sh)"
-OLD_BEGIN="-- BEGIN:dictate-around (managed by tb-claude-kit scripts/install-dictate-around)"
 END="-- END:dictate-around"
 BREW_BIN="/opt/homebrew/bin"                 # Apple silicon
 [ -d "$BREW_BIN" ] || BREW_BIN="/usr/local/bin"  # Intel
@@ -55,16 +53,6 @@ MACOS_MAJOR="$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)"
 say()  { printf '%s\n' "$*"; }
 warn() { printf '! %s\n' "$*" >&2; }
 usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
-
-# Settings used to live in ~/.config/claude-kit/dictate-around.json. Move them (or the symlink
-# pointing at them) to the new place once.
-migrate_config() {
-  if [ ! -e "$CONFIG" ] && [ ! -L "$CONFIG" ] && { [ -e "$OLD_CONFIG" ] || [ -L "$OLD_CONFIG" ]; }; then
-    mkdir -p "$(dirname "$CONFIG")"
-    mv "$OLD_CONFIG" "$CONFIG"
-    say "Moved your settings: $OLD_CONFIG -> $CONFIG"
-  fi
-}
 
 list_inputs() {
   # ffmpeg exits non-zero after listing devices; that's expected.
@@ -97,8 +85,8 @@ PY
 
 remove_block() {
   [ -f "$HS_INIT" ] || return 0
-  /usr/bin/awk -v b="$BEGIN" -v o="$OLD_BEGIN" -v e="$END" '
-    $0 == b || $0 == o { skip = 1; next }
+  /usr/bin/awk -v b="$BEGIN" -v e="$END" '
+    $0 == b { skip = 1; next }
     $0 == e { skip = 0; next }
     !skip' "$HS_INIT" > "$HS_INIT.tmp" && mv "$HS_INIT.tmp" "$HS_INIT"
 }
@@ -126,7 +114,6 @@ uses_fn() {
   case "$hk" in double*fn|double*globe) return 0 ;; *) return 1 ;; esac
 }
 
-migrate_config
 MIC=""; HOTKEY=""; DUCK=""
 while [ $# -gt 0 ]; do
   case "$1" in

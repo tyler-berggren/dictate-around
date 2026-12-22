@@ -32,9 +32,6 @@ local HOME = os.getenv("HOME")
 -- Homebrew lives in /opt/homebrew on Apple silicon and /usr/local on Intel.
 local BREW = hs.fs.attributes("/opt/homebrew/bin") and "/opt/homebrew/bin" or "/usr/local/bin"
 M.configPath = HOME .. "/.config/dictate-around/config.json"
-if not hs.fs.attributes(M.configPath) and hs.fs.attributes(HOME .. "/.config/claude-kit/dictate-around.json") then
-  M.configPath = HOME .. "/.config/claude-kit/dictate-around.json" -- older location, until install.sh moves it
-end
 
 local defaults = {
   warmMic         = false,
