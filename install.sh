@@ -151,7 +151,8 @@ while [ $# -gt 0 ]; do
       rm -f "$DUCK_BIN" "$MIC_BIN"
       pgrep -x Hammerspoon >/dev/null && reload_hammerspoon
       say "Removed the dictate-around hook and module link."
-      say "Left in place: Hammerspoon, ffmpeg, whisper-cpp, $MODEL, $CONFIG."
+      say "Left in place: Hammerspoon, ffmpeg, whisper-cpp, $MODEL, $CONFIG,"
+      say "and your recent dictations in $HOME/.local/share/dictate-around/history."
       exit 0 ;;
     --mic)    MIC="${2:?--mic needs a device name, or \"default\"}"; shift 2 ;;
     --hotkey) HOTKEY="${2:?--hotkey needs a spec, e.g. double-fn or ctrl+alt+d}"; shift 2 ;;

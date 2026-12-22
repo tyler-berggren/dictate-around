@@ -28,6 +28,8 @@ into the field where you started.
   No account, no API key, and no audio leaves the machine.
 - **Leaves your clipboard alone.** It pastes through the clipboard and then puts back what was
   there.
+- **Doesn't lose what you said.** Your last three dictations are kept as files, one click away in
+  the menu bar.
 
 ---
 
@@ -101,7 +103,7 @@ init.lua: hooked
 config:   { "mic": "Headset Mic", "duck": "mid"}
 model:    /Users/you/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin
 fn key:   Do Nothing (ok)
-running:  listening=true hotkey=double-fn accessibility=true state=idle mic=Headset Mic model=ok duck=mid
+running:  listening=true hotkey=double-fn accessibility=true state=idle mic=Headset Mic model=ok duck=mid warmMic=off history=3/3
 ```
 
 ## Using it
@@ -117,7 +119,17 @@ running:  listening=true hotkey=double-fn accessibility=true state=idle mic=Head
    the text and restores your clipboard. You're left there, in the field you started in.
 
 If it can't bring the original app back to the front within two seconds, it doesn't paste
-anywhere. It leaves the text on your clipboard and tells you, so you can paste it yourself.
+anywhere. It leaves the text on your clipboard and tells you, so you can paste it yourself. If a
+system dialog has taken the keyboard, it waits up to 20 seconds for you to close it, then pastes.
+After pasting it checks that the text reached the field; if it didn't, the text stays on your
+clipboard and you get an alert.
+
+### Recent dictations
+
+The mic icon in the menu bar lists your last three dictations. **Click one to copy it.** If a
+transcription failed, clicking it tries again from the saved audio. *Show Files in Finder* opens
+`~/.local/share/dictate-around/history/`, which holds a `.wav` and a `.txt` for each. Older ones
+are deleted as new ones arrive; change how many are kept with `history` below.
 
 ## Settings
 
@@ -141,6 +153,7 @@ doesn't need to exist.
 | `duck` | `"mid"` | How far to turn other audio down while recording: `"min"`, `"mid"`, `"max"` or `"off"`. |
 | `language` | `"en"` | The language you speak, as a whisper language code (`"de"`, `"es"`, `"ja"`...), or `"auto"` to detect it. |
 | `returnToCurrent` | `false` | After pasting, go back to wherever you were when you stopped, instead of staying in the original field. |
+| `history` | `3` | How many dictations to keep, audio and text. `0` keeps none. |
 | `tapMax` | `0.30` | The longest press, in seconds, that counts as a tap for a double-tap hotkey. |
 | `doubleTapWindow` | `0.40` | The longest gap, in seconds, between the two taps. |
 | `model` | `~/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin` | The whisper.cpp model file. |
@@ -258,6 +271,10 @@ dictate-around asks for the original window, **waits until that app is actually 
 (nudging it again if needed, for up to two seconds), puts the cursor back in the original field,
 and only then pastes with ⌘V. Your clipboard is saved first and restored after.
 
+Being frontmost isn't enough, though: a system prompt can take the keyboard while your app still
+counts as frontmost, and ⌘V then goes to the prompt. So it also checks which process owns the
+focused element before pasting, and compares the length of the field before and after.
+
 Detecting a double-tap of Fn has a quirk worth knowing if you change the code: each time Fn is
 released, macOS sends an extra key event (key code 179, the Globe key). It has to be ignored, or
 it looks like a normal keypress between the taps and cancels the double-tap.
@@ -289,9 +306,12 @@ The recording was silent. Check that the right mic is selected and not muted (ma
 a mute switch or a flip-up boom), and that Hammerspoon has microphone permission in Privacy &
 Security → Microphone.
 
-**"Couldn't return to … — text is on your clipboard"**
-The original app wouldn't come to the front, for example because its window was closed meanwhile.
-Paste with ⌘V.
+**"Couldn't return to …" or "The paste didn't reach …"**
+The original app wouldn't come to the front, for example because its window was closed meanwhile,
+or it ignored the paste. The text is on your clipboard: paste with ⌘V.
+
+**The text didn't show up anywhere.**
+Click the mic icon in the menu bar and pick the dictation to copy it.
 
 **The text went into the right app but not the right field.**
 Some apps, web pages and Electron apps especially, may not let another app put the cursor back in
@@ -300,7 +320,8 @@ the field before you stop avoids it.
 
 **Hammerspoon says "dictate-around ready" but transcription fails.**
 Run whisper by hand to see the error:
-`/opt/homebrew/bin/whisper-cli -m ~/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin -f "$TMPDIR/dictate-around.wav"`.
+`/opt/homebrew/bin/whisper-cli -m ~/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin -f <file>`,
+with the newest `.wav` from `~/.local/share/dictate-around/history/`.
 
 **The installer says ffmpeg "won't run".**
 Homebrew upgraded a library under it. `brew reinstall ffmpeg` (or `ffmpeg-full`, whichever you
@@ -313,18 +334,21 @@ Tools (`xcode-select --install`) and re-run `./install.sh`. Ducking needs macOS 
 ## Privacy
 
 - With `warmMic` enabled, macOS shows the microphone in use while idle. The helper keeps the latest quarter-second in memory and includes it at the start of each take. Set `warmMic` to `false` and reload Hammerspoon to release the mic between takes. After a reload or device reconnection, the device needs a moment to warm up.
-- Audio is recorded to one temporary file, `$TMPDIR/dictate-around.wav`, overwritten on every use.
+- Your last three dictations, audio and text, are kept unencrypted in
+  `~/.local/share/dictate-around/history/`, a folder only your user account can open. Set `history`
+  to `0` to keep none; audio then stays in one temporary file, overwritten on every use. Files
+  already there aren't deleted until the next dictation.
 - Transcription runs entirely on your Mac. The only network access is the installer downloading
   the model once from Hugging Face, and Homebrew installing the tools.
-- Nothing is logged. The transcribed text exists only in the field you pasted it into (and on your
-  clipboard, if it couldn't get back to the original app).
+- Nothing else is logged. Apart from the history, the text exists only in the field you pasted it
+  into (and on your clipboard, if it couldn't be pasted).
 
 ## Limitations
 
 - **Text arrives when you stop, not word by word.** That's the trade for being able to move
   around: nothing is typed while you talk.
 - **It pastes.** A field that blocks pasting won't receive the text; it stays on your clipboard
-  instead.
+  instead. In the few apps whose fields can't be read, it can't tell; use the menu bar icon.
 - **One recording at a time.** A press while it's transcribing is ignored.
 - **Long recordings take longer to transcribe.** A sentence or two takes a second or two on
   Apple silicon; minutes of speech take noticeably longer.
@@ -338,12 +362,11 @@ Tools (`xcode-select --install`) and re-run `./install.sh`. Ducking needs macOS 
 ```
 
 This removes the block from `~/.hammerspoon/init.lua`, the module link and the ducking helper. It
-leaves Hammerspoon, ffmpeg, whisper-cpp, the model and your settings, since other things may use
-them. To remove those too:
+leaves Hammerspoon, ffmpeg, whisper-cpp, the model, your settings and your recent dictations. To remove those too:
 
 ```bash
 rm ~/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin
-rm -r ~/.config/dictate-around
+rm -r ~/.config/dictate-around ~/.local/share/dictate-around
 brew uninstall whisper-cpp            # and ffmpeg / hammerspoon, if nothing else needs them
 ```
 
@@ -356,6 +379,7 @@ brew uninstall whisper-cpp            # and ffmpeg / hammerspoon, if nothing els
 | `install.sh` | Install, update, settings, status, uninstall. |
 | `~/.config/dictate-around/config.json` | Your settings. |
 | `~/.local/share/whisper/` | Speech models. |
+| `~/.local/share/dictate-around/history/` | Your last few dictations, `.wav` and `.txt`. |
 | `~/.local/share/dictate-around/dictate-around-duck` | The built ducking helper. |
 
 ---

@@ -5,7 +5,8 @@
 --   hotkey          remember the focused text field, start recording from the configured mic
 --   (move around)   click, scroll, switch apps; nothing is typed while you talk
 --   hotkey again    stop, transcribe on this Mac with whisper.cpp, paste into the field
---                   where you started, restore the clipboard
+--                   where you started, check that it arrived, restore the clipboard
+--   menu bar icon   the last few dictations; click one to copy it
 --
 -- Settings: ~/.config/dictate-around/config.json (every key optional)
 --   hotkey           "double-fn" (default), "double-rightcmd", "double-ctrl", ... or a combination
@@ -16,6 +17,7 @@
 --   returnToCurrent  after pasting, go back to where you were when you stopped; default false
 --   duck             while recording, turn other audio down like macOS Dictation does, on any
 --                    output device: "min", "mid" (default), "max", or "off"
+--   history          how many dictations to keep as files, default 3; 0 keeps none
 --   tapMax           longest Fn press, in seconds, that counts as a tap; default 0.30
 --   doubleTapWindow  longest gap, in seconds, between the two taps; default 0.40
 --   ffmpeg, whisper  binary paths; default /opt/homebrew/bin/ffmpeg and /opt/homebrew/bin/whisper-cli
@@ -43,6 +45,7 @@ local defaults = {
   language        = "en",
   returnToCurrent = false,
   duck            = "mid",
+  history         = 3,
   tapMax          = 0.30,
   doubleTapWindow = 0.40,
   ffmpeg          = BREW .. "/ffmpeg",
@@ -68,10 +71,11 @@ local function loadConfig()
 end
 
 local cfg = loadConfig()
+cfg.history = math.max(0, math.floor(tonumber(cfg.history) or defaults.history))
 local wav = (os.getenv("TMPDIR") or "/tmp/") .. "dictate-around.wav"
 local state = "idle"   -- idle | starting | recording | stopping | transcribing
 local origin = nil     -- { app, win, el } captured when recording starts
-local recTask, indicator = nil, nil
+local recTask, whisperTask = nil, nil
 local duckTask = nil   -- the dictate-around-duck process while other audio is turned down
 
 -- Duck playback without reopening the microphone or changing device volume.
@@ -100,40 +104,169 @@ local function focusedElement()
   return ok and el or nil
 end
 
+-- The menu-bar icon is always there: a mic outline when idle, an emoji while working.
+local idleIcon
+do
+  local c = hs.canvas.new({ x = 0, y = 0, w = 18, h = 18 })
+  c[1] = { type = "rectangle", action = "fill", fillColor = { white = 0 },
+           frame = { x = 6.5, y = 1.5, w = 5, h = 9 }, roundedRectRadii = { xRadius = 2.5, yRadius = 2.5 } }
+  c[2] = { type = "segments", action = "stroke", strokeColor = { white = 0 }, strokeWidth = 1.4,
+           coordinates = { { x = 4, y = 8 }, { x = 4, y = 9, c1x = 4, c1y = 8.3, c2x = 4, c2y = 8.6 },
+             { x = 14, y = 9, c1x = 4.4, c1y = 14.8, c2x = 13.6, c2y = 14.8 }, { x = 14, y = 8 } } }
+  c[3] = { type = "segments", action = "stroke", strokeColor = { white = 0 }, strokeWidth = 1.4,
+           coordinates = { { x = 9, y = 13.4 }, { x = 9, y = 16.3 } } }
+  c[4] = { type = "segments", action = "stroke", strokeColor = { white = 0 }, strokeWidth = 1.4,
+           coordinates = { { x = 6, y = 16.3 }, { x = 12, y = 16.3 } } }
+  idleIcon = c:imageFromCanvas()
+  c:delete()
+end
+
+local menu = hs.menubar.new(true, "dictate-around")
+
 local function showIndicator(title)
-  if not indicator then indicator = hs.menubar.new() end
-  indicator:setTitle(title)
+  if not menu then return end
+  menu:setIcon(nil)
+  menu:setTitle(title)
 end
 
 local function hideIndicator()
-  if indicator then indicator:delete(); indicator = nil end
+  if not menu then return end
+  menu:setTitle(nil)
+  menu:setIcon(idleIcon, true)
 end
 
-local function reset(msg)
+local function reset(msg, seconds)
   unduck()
-  state, origin, recTask = "idle", nil, nil
+  state, origin, recTask, whisperTask = "idle", nil, nil, nil
   hideIndicator()
-  if msg then hs.alert.show(msg, 3) end
+  if msg then hs.alert.show(msg, seconds or 3) end
+end
+
+-- Hammerspoon stops a timer once Lua garbage-collects it, so a bare hs.timer.doAfter can
+-- silently never fire. Every one-shot timer here goes through after(), which holds on to it.
+-- An error inside a step resets the state instead of leaving the hotkey dead.
+local timers = {}
+local function after(seconds, fn)
+  local t
+  t = hs.timer.doAfter(seconds, function()
+    timers[t] = nil
+    local ok, err = xpcall(fn, debug.traceback)
+    if not ok then
+      print("dictate-around: " .. tostring(err))
+      reset("dictate-around hit an error. Your dictation is in the menu bar icon.", 6)
+    end
+  end)
+  timers[t] = true
+end
+
+-- History: the last cfg.history dictations as <date_time>.wav and .txt, newest first. The audio
+-- is filed before transcription starts, so a failure at any later step can't lose it.
+local historyDir = HOME .. "/.local/share/dictate-around/history"
+
+local function historyBases()
+  local seen, bases = {}, {}
+  if hs.fs.attributes(historyDir) then
+    for file in hs.fs.dir(historyDir) do
+      local base = file:match("^(%d+%-%d+%-%d+_%d+)%.wav$") or file:match("^(%d+%-%d+%-%d+_%d+)%.txt$")
+      if base and not seen[base] then seen[base] = true; table.insert(bases, base) end
+    end
+  end
+  table.sort(bases, function(a, b) return a > b end)
+  return bases
+end
+
+local function dropEntry(base)
+  os.remove(historyDir .. "/" .. base .. ".wav")
+  os.remove(historyDir .. "/" .. base .. ".txt")
+end
+
+local function prune()
+  for i, base in ipairs(historyBases()) do
+    if i > cfg.history then dropEntry(base) end
+  end
+end
+
+-- Move the finished recording into the history. Returns its name, or nil if history is off.
+local function fileRecording()
+  if cfg.history < 1 or not hs.fs.attributes(wav) then return nil end
+  if not hs.fs.attributes(historyDir) then
+    os.execute("/bin/mkdir -p '" .. historyDir .. "' && /bin/chmod 700 '" .. historyDir .. "'")
+  end
+  local base = os.date("%Y-%m-%d_%H%M%S")
+  if not os.rename(wav, historyDir .. "/" .. base .. ".wav") then return nil end
+  return base
+end
+
+local function readText(base)
+  local f = io.open(historyDir .. "/" .. base .. ".txt", "r")
+  if not f then return nil end
+  local text = f:read("a")
+  f:close()
+  return text
+end
+
+local function saveText(base, text)
+  local f = io.open(historyDir .. "/" .. base .. ".txt", "w")
+  if f then f:write(text); f:close() end
+end
+
+-- A recording that broke off part-way: keep what there is.
+local function salvage(msg)
+  if (hs.fs.attributes(wav, "size") or 0) > 32000 and fileRecording() then -- over a second
+    prune()
+    msg = msg .. "\nThe audio so far is in the menu bar icon."
+  end
+  reset(msg, 6)
 end
 
 local function sameWindow(a, b)
   return a and b and a:id() == b:id()
 end
 
+-- How much text a field holds, or nil if it can't be read. This is how a paste is checked.
+local function textLength(el)
+  if not el then return nil end
+  local ok, n = pcall(function()
+    local v = el:attributeValue("AXValue")
+    if type(v) == "string" then return #v end
+    return el:attributeValue("AXNumberOfCharacters")
+  end)
+  return ok and type(n) == "number" and n or nil
+end
+
+local PASTE_CHECK = 2   -- seconds to wait for the text to show up in the field
+local FOCUS_WAIT  = 20  -- seconds to wait for a dialog that has taken the keyboard to go away
+
 local function insert(text)
   local o = origin
   local here = { win = hs.window.focusedWindow(), el = focusedElement() }
+
+  -- Never lose the text: leave it on the clipboard and say so.
+  local function giveUp(why)
+    hs.pasteboard.setContents(text)
+    reset(why .. "\nYour dictation is on the clipboard: press ⌘V.", 8)
+  end
+
+  if not o or not o.app then return giveUp("Couldn't tell where you started.") end
 
   local function originIsFront()
     local f = hs.application.frontmostApplication()
     return f and f:pid() == o.app:pid()
   end
 
+  -- A system dialog can hold the keyboard while the original app still counts as frontmost.
+  -- True only when another process is known to have it.
+  local function keyboardIsElsewhere()
+    local el = focusedElement()
+    local ok, pid = pcall(function() return el and el:pid() end)
+    return ok and pid and pid ~= o.app:pid()
+  end
+
   local function finish()
     if cfg.returnToCurrent and here.win and not sameWindow(here.win, o.win) then
       here.win:focus()
       if here.el then
-        hs.timer.doAfter(0.2, function()
+        after(0.2, function()
           pcall(function() here.el:setAttributeValue("AXFocused", true) end)
         end)
       end
@@ -143,50 +276,149 @@ local function insert(text)
 
   local function paste()
     if o.el then pcall(function() o.el:setAttributeValue("AXFocused", true) end) end
-    hs.timer.doAfter(0.1, function()
+    after(0.1, function()
+      if not originIsFront() or keyboardIsElsewhere() then
+        return giveUp("Something else took the keyboard, so nothing was pasted.")
+      end
+      local field = focusedElement()
+      local before = textLength(field)
       local saved = hs.pasteboard.readAllData()
       hs.pasteboard.setContents(text)
+      local change = hs.pasteboard.changeCount()
       hs.eventtap.keyStroke({ "cmd" }, "v", 0)
-      hs.timer.doAfter(0.4, function()
-        hs.pasteboard.writeAllData(saved)
+
+      local function restore()
+        -- unless something else was copied meanwhile
+        if hs.pasteboard.changeCount() == change then hs.pasteboard.writeAllData(saved) end
         finish()
-      end)
+      end
+      local waited = 0
+      local function check()
+        waited = waited + 0.1
+        local now = textLength(field)
+        if before and now and now ~= before then
+          after(0.3, restore)
+        elseif waited < PASTE_CHECK then
+          after(0.1, check)
+        elseif before and now then
+          giveUp("The paste didn't reach " .. (o.app:name() or "the app") .. ".")
+        else
+          restore() -- this field can't be read, so there's no telling; the history has the text
+        end
+      end
+      after(0.1, check)
     end)
   end
 
-  -- Bring the original window forward and wait (up to 2s) until its app is really frontmost.
-  -- Activation is asynchronous on recent macOS; pasting earlier lands in the wrong app.
-  if o.win then o.win:focus() else o.app:activate() end
-  local waited = 0
-  local poll
-  poll = hs.timer.doEvery(0.05, function()
+  -- Bring the original window forward and wait until its app is really frontmost and has the
+  -- keyboard. Activation is asynchronous on recent macOS; pasting earlier lands in the wrong app.
+  local function raise()
+    if o.win then o.win:focus() else o.app:activate() end
+  end
+  raise()
+  local waited, told = 0, false
+  local function poll()
     waited = waited + 0.05
-    if originIsFront() then
-      poll:stop()
-      hs.timer.doAfter(0.1, paste)
-    elseif waited >= 2 then
-      poll:stop()
-      hs.pasteboard.setContents(text)
-      reset("Couldn't return to " .. o.app:name() .. " — text is on your clipboard")
-    elseif o.win and waited > 0.5 and math.fmod(waited, 0.5) < 0.05 then
-      o.win:focus() -- nudge again
+    local front = originIsFront()
+    if front and not keyboardIsElsewhere() then
+      after(0.1, paste)
+    elseif waited >= (front and FOCUS_WAIT or 2) then
+      giveUp("Couldn't return to " .. (o.app:name() or "the app") .. ".")
+    else
+      if front and waited > 1 and not told then
+        told = true
+        hs.alert.show("Another window has the keyboard. Close it and your dictation will be pasted.", 6)
+      elseif not front and waited > 0.5 and math.fmod(waited, 0.5) < 0.05 then
+        raise() -- nudge again
+      end
+      after(0.05, poll)
     end
-  end)
+  end
+  after(0.05, poll)
+end
+
+-- Run whisper on a file, then call done(text) or failed(message).
+local function runWhisper(path, done, failed)
+  whisperTask = hs.task.new(cfg.whisper, function(code, out, err)
+    if code ~= 0 then return failed("Transcription failed: " .. (err or ""):sub(1, 200)) end
+    done(((out or "")
+      :gsub("%[[^%]]*%]", "") -- drop [BLANK_AUDIO] and similar
+      :gsub("%s+", " ")
+      :gsub("^%s+", ""):gsub("%s+$", "")))
+  end, { "-m", cfg.model, "-f", path, "-l", cfg.language, "-np" })
+  if not whisperTask or not whisperTask:start() then failed("Couldn't start " .. cfg.whisper) end
 end
 
 local function transcribe()
   state = "transcribing"
   showIndicator("✍︎")
-  hs.task.new(cfg.whisper, function(code, out, err)
-    if code ~= 0 then return reset("Transcription failed: " .. (err or ""):sub(1, 200)) end
-    local text = (out or "")
-      :gsub("%[[^%]]*%]", "") -- drop [BLANK_AUDIO] and similar
-      :gsub("%s+", " ")
-      :gsub("^%s+", ""):gsub("%s+$", "")
-    if text == "" then return reset("No speech detected") end
+  local base = fileRecording()
+  prune()
+  runWhisper(base and (historyDir .. "/" .. base .. ".wav") or wav, function(text)
+    if text == "" then
+      if base then dropEntry(base) end
+      return reset("No speech detected")
+    end
+    if base then saveText(base, text) end
     insert(text)
-  end, { "-m", cfg.model, "-f", wav, "-l", cfg.language, "-np" }):start()
+  end, function(msg)
+    reset(msg .. (base and "\nThe audio is in the menu bar icon; click it to try again." or ""), 6)
+  end)
 end
+
+-- Menu: click a dictation to copy it. One without text (its transcription failed) is
+-- transcribed first.
+local function copyEntry(base)
+  local text = readText(base)
+  if text then
+    hs.pasteboard.setContents(text)
+    return hs.alert.show("Dictation copied", 1.5)
+  end
+  if state ~= "idle" then return hs.alert.show("dictate-around is busy; try again in a moment", 2) end
+  state = "transcribing"
+  showIndicator("✍︎")
+  runWhisper(historyDir .. "/" .. base .. ".wav", function(result)
+    if result == "" then return reset("No speech detected") end
+    saveText(base, result)
+    hs.pasteboard.setContents(result)
+    reset("Dictation copied", 1.5)
+  end, function(msg) reset(msg, 6) end)
+end
+
+local function preview(text)
+  local cut = utf8.len(text) and utf8.offset(text, 56)
+  return cut and cut <= #text and text:sub(1, cut - 1) .. "…" or text
+end
+
+local function buildMenu()
+  local items = {}
+  for i, base in ipairs(historyBases()) do
+    if i > cfg.history then break end
+    local date, h, m = base:match("^(.-)_(%d%d)(%d%d)")
+    local when = h .. ":" .. m
+    if date ~= os.date("%Y-%m-%d") then when = date .. " " .. when end
+    local size = hs.fs.attributes(historyDir .. "/" .. base .. ".wav", "size")
+    if size then -- 16 kHz, mono, 16-bit
+      local secs = math.floor(size / 32000 + 0.5)
+      when = string.format("%s  (%d:%02d)", when, secs // 60, secs % 60)
+    end
+    local text = readText(base)
+    table.insert(items, { title = when .. "  " .. (text and preview(text) or "Not transcribed: click to try again"),
+                          tooltip = text, fn = function() copyEntry(base) end })
+  end
+  if #items == 0 then
+    return { { title = cfg.history < 1 and "History is off" or "No dictations yet", disabled = true } }
+  end
+  table.insert(items, 1, { title = "Click to copy", disabled = true })
+  table.insert(items, { title = "-" })
+  table.insert(items, { title = "Show Files in Finder", fn = function()
+    hs.task.new("/usr/bin/open", nil, { historyDir }):start()
+  end })
+  return items
+end
+
+if menu then menu:setMenu(buildMenu) end
+hideIndicator()
 
 local function startRecording()
   local mic = micName()
@@ -197,7 +429,7 @@ local function startRecording()
     if state == "stopping" then
       transcribe() -- ffmpeg exits 255 on SIGINT; the file is complete
     elseif state == "starting" or state == "recording" then
-      reset("Recording failed (is \"" .. mic .. "\" connected?)\n" .. (err or ""):sub(-200))
+      salvage("Recording failed (is \"" .. mic .. "\" connected?)\n" .. (err or ""):sub(-200))
     end
   end, { "-hide_banner", "-loglevel", "error", "-y",
          "-f", "avfoundation", "-probesize", "32", "-analyzeduration", "1",
@@ -220,7 +452,7 @@ local function startRecording()
     state = "recording"
     showIndicator("🎙")
     hs.sound.getByName("Tink"):play()
-    hs.timer.doAfter(0.25, function()
+    after(0.25, function()
       if recTask == task and state == "recording" then duck() end
     end)
   end)
@@ -249,7 +481,7 @@ local function arm()
     os.remove(marker)
     if state == "stopping" and code == 0 then transcribe()
     elseif state == "recording" or state == "starting" or state == "stopping" then
-      reset("Microphone stream interrupted: " .. mic)
+      salvage("Microphone stream interrupted: " .. mic)
     end
   end, function(_, out)
     if out and out:find("ready", 1, true) then
@@ -349,7 +581,7 @@ local function doubleTapWatcher(target)
       if not dirty and isTarget and now - downAt <= cfg.tapMax then
         if now - lastTap <= cfg.doubleTapWindow then
           lastTap = 0
-          hs.timer.doAfter(0, toggle)
+          after(0, toggle)
         else
           lastTap = now
         end
@@ -409,11 +641,12 @@ function M.status()
     -- an eventtap reports isEnabled(); a bound hs.hotkey is live as long as it exists
     if M.tap.isEnabled then listening = M.tap:isEnabled() else listening = true end
   end
-  return string.format("listening=%s hotkey=%s accessibility=%s state=%s mic=%s model=%s duck=%s warmMic=%s",
+  return string.format("listening=%s hotkey=%s accessibility=%s state=%s mic=%s model=%s duck=%s warmMic=%s history=%d/%d",
     tostring(listening), bindError and ("ERROR " .. bindError) or cfg.hotkey,
     tostring(hs.accessibilityState()), state,
     tostring(micName()), hs.fs.attributes(cfg.model) and "ok" or "missing",
-    tostring(cfg.duck) .. ((tostring(cfg.duck) ~= "off" and not hs.fs.attributes(cfg.duckHelper)) and " (helper not built)" or ""), cfg.warmMic and (warmReady and "ready" or "warming") or "off")
+    tostring(cfg.duck) .. ((tostring(cfg.duck) ~= "off" and not hs.fs.attributes(cfg.duckHelper)) and " (helper not built)" or ""), cfg.warmMic and (warmReady and "ready" or "warming") or "off",
+    #historyBases(), cfg.history)
 end
 
 if bindError then
